@@ -81,7 +81,8 @@ type Instance struct {
 	updateFails   int
 	updateRetryAt time.Time
 
-	lastRestartDay string
+	lastRestartDay  string
+	restartWaitSaid time.Time // the scheduled restart's wait for an empty server that Activity was told of
 
 	cpu       float64 // percent of the whole machine
 	mem       uint64

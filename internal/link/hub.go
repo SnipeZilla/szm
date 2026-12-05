@@ -67,12 +67,18 @@ type conn struct {
 	out   chan []byte
 	done  chan struct{}
 	since time.Time
+	// alive: the node says, every aliveEvery, that it still works on each request it has (X-Link-Alive on its
+	// feed): a request it says nothing of for aliveLimit is lost (its answer, or the request itself, went missing on
+	// a bad connection), and the browser is told at once instead of after workLimit.
+	alive bool
 }
 
 type pending struct {
 	node     string
+	conn     *conn // the connection the request went through
 	body     io.ReadCloser
-	activity atomic.Int64 // when the node last read some of the body (unix nano)
+	activity atomic.Int64 // when the node last did something with it: read some of its body, sent some of its answer, said it works on it (unix nano)
+	bodyRead atomic.Int64 // when the node last read some of the body (unix nano)
 	bodyDone atomic.Bool  // ... all of it
 	head     chan resHead
 	data     chan []byte
@@ -305,7 +311,7 @@ func (h *Hub) feed(w http.ResponseWriter, r *http.Request, n Node) {
 		linkErr(w, http.StatusInternalServerError, "streaming not supported")
 		return
 	}
-	c := &conn{out: make(chan []byte, 512), done: make(chan struct{}), since: now()}
+	c := &conn{out: make(chan []byte, 512), done: make(chan struct{}), since: now(), alive: r.Header.Get("X-Link-Alive") != ""}
 	h.mu.Lock()
 	if old := h.conns[n.ID]; old != nil {
 		close(old.done)
@@ -322,7 +328,7 @@ func (h *Hub) feed(w http.ResponseWriter, r *http.Request, n Node) {
 			delete(h.conns, n.ID)
 		}
 		h.mu.Unlock()
-		h.dropPending(n.ID)
+		h.dropPending(n.ID, c) // those that went through this connection (not a newer one's)
 		if last && h.OnOnline != nil {
 			h.OnOnline(n, false)
 		}
@@ -359,13 +365,18 @@ func (h *Hub) feed(w http.ResponseWriter, r *http.Request, n Node) {
 
 // send queues an event for a node.
 func (h *Hub) send(id, kind string, v any) error {
-	b, _ := json.Marshal(v)
 	h.mu.Lock()
 	c := h.conns[id]
 	h.mu.Unlock()
+	return sendOn(c, kind, v)
+}
+
+// sendOn queues an event on a node's connection.
+func sendOn(c *conn, kind string, v any) error {
 	if c == nil {
 		return errOffline
 	}
+	b, _ := json.Marshal(v)
 	select {
 	case c.out <- []byte("event: " + kind + "\ndata: " + string(b) + "\n\n"):
 		return nil
@@ -387,12 +398,12 @@ func (h *Hub) getPending(rid, node string) *pending {
 	return nil
 }
 
-// dropPending ends the requests of a node that went away.
-func (h *Hub) dropPending(node string) {
+// dropPending ends the requests that went through a node's connection that ended.
+func (h *Hub) dropPending(node string, c *conn) {
 	h.mu.Lock()
 	var list []*pending
 	for _, p := range h.pend {
-		if p.node == node {
+		if p.node == node && p.conn == c {
 			list = append(list, p)
 		}
 	}
@@ -415,7 +426,7 @@ func (h *Hub) body(w http.ResponseWriter, r *http.Request, n Node) {
 	if _, err := io.Copy(w, &activeReader{r: b, p: p}); err == nil {
 		p.bodyDone.Store(true)
 	}
-	p.activity.Store(now().UnixNano())
+	p.read()
 }
 
 // activeReader notes when the node reads the body: the answer comes after it.
@@ -426,8 +437,15 @@ type activeReader struct {
 
 func (a *activeReader) Read(b []byte) (int, error) {
 	n, err := a.r.Read(b)
-	a.p.activity.Store(now().UnixNano())
+	a.p.read()
 	return n, err
+}
+
+// read notes that the node read some of the body.
+func (p *pending) read() {
+	t := now().UnixNano()
+	p.bodyRead.Store(t)
+	p.activity.Store(t)
 }
 
 // res receives a piece of the node's answer: its head first (X-Link-Head), then the body, in order; end=1 the last.
@@ -435,6 +453,11 @@ func (h *Hub) res(w http.ResponseWriter, r *http.Request, n Node) {
 	p := h.getPending(r.PathValue("rid"), n.ID)
 	if p == nil {
 		linkErr(w, http.StatusGone, "the browser left")
+		return
+	}
+	p.activity.Store(now().UnixNano())
+	if r.URL.Query().Get("alive") != "" { // the node still works on it
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if hv := r.Header.Get("X-Link-Head"); hv != "" {
@@ -547,21 +570,31 @@ var skipHeader = map[string]bool{"Connection": true, "Keep-Alive": true, "Transf
 	"X-Content-Type-Options": true, "Referrer-Policy": true}
 
 // How long the hub waits for a node's answer: as long as the node reads the body (an upload), and readLimit when it
-// stops reading it; workLimit after (or without) one. Checked every waitCheck.
+// stops reading it; workLimit after (or without) one. Checked every waitCheck. A node that says it still works on its
+// requests (conn.alive) gets aliveLimit without a sign, all along.
 var (
-	readLimit = 2 * time.Minute
-	workLimit = 30 * time.Minute
-	waitCheck = 5 * time.Second
+	readLimit  = 2 * time.Minute
+	workLimit  = 30 * time.Minute
+	aliveLimit = 45 * time.Second
+	waitCheck  = 5 * time.Second
 )
 
-// Forward has a node answer a user's request: path is the node's own ("/api/servers/css-1/console?x=1").
-func (h *Hub) Forward(w http.ResponseWriter, r *http.Request, nodeID, path string, u User) {
+// ErrCut: the answer was cut after its head went (the node went away, or stopped saying anything): the caller ends
+// it as broken, not as a whole answer.
+var ErrCut = errors.New("the answer was cut")
+
+// Forward has a node answer a user's request: path is the node's own ("/api/servers/css-1/console?x=1"). It gives
+// ErrCut when the answer was cut after its head.
+func (h *Hub) Forward(w http.ResponseWriter, r *http.Request, nodeID, path string, u User) error {
 	n, ok := h.st.Get().Node(nodeID)
 	if !ok {
 		linkErr(w, http.StatusNotFound, "No such machine.")
-		return
+		return nil
 	}
-	p := &pending{node: nodeID, head: make(chan resHead, 1), data: make(chan []byte, 8), end: make(chan struct{}),
+	h.mu.Lock()
+	c := h.conns[nodeID]
+	h.mu.Unlock()
+	p := &pending{node: nodeID, conn: c, head: make(chan resHead, 1), data: make(chan []byte, 8), end: make(chan struct{}),
 		gone: make(chan struct{})}
 	length := r.ContentLength
 	if r.Body != nil && r.Body != http.NoBody && length != 0 {
@@ -586,16 +619,31 @@ func (h *Hub) Forward(w http.ResponseWriter, r *http.Request, nodeID, path strin
 		}
 	}
 	req := request{ID: rid, Method: r.Method, Path: path, Header: hdr, Length: length, User: u}
-	if err := h.send(nodeID, "req", req); err != nil {
+	if err := sendOn(c, "req", req); err != nil {
 		linkErr(w, http.StatusBadGateway, n.Name+" is not connected to this hub right now.")
-		return
+		return nil
 	}
-	cancel := func() { _ = h.send(nodeID, "cancel", map[string]string{"id": rid}) }
+	cancel := func() { _ = sendOn(c, "cancel", map[string]string{"id": rid}) }
 	// The answer may take long: an upload is answered once all of it arrived, a paste once it is copied. No limit
-	// while the node reads the body; after (or without one), long enough for any work.
-	p.activity.Store(now().UnixNano())
+	// while the node reads the body; after (or without one), long enough for any work. A node that says it still
+	// works on it: as long as it says so.
+	p.read()
 	check := time.NewTicker(waitCheck)
 	defer check.Stop()
+	alive := c != nil && c.alive
+	quiet := func() bool { // a node that says it works on it, silent
+		return alive && now().Sub(time.Unix(0, p.activity.Load())) > aliveLimit
+	}
+	silent := func() bool { // no answer coming
+		if quiet() {
+			return true
+		}
+		since := now().Sub(time.Unix(0, p.bodyRead.Load())) // the last of its body read, or its start
+		if length != 0 && !p.bodyDone.Load() {
+			return since > readLimit // the body is not all read: the node stopped reading it
+		}
+		return since > workLimit
+	}
 	var hd resHead
 	for waiting := true; waiting; {
 		select {
@@ -603,20 +651,15 @@ func (h *Hub) Forward(w http.ResponseWriter, r *http.Request, nodeID, path strin
 			waiting = false
 		case <-p.gone:
 			linkErr(w, http.StatusBadGateway, n.Name+" went offline.")
-			return
+			return nil
 		case <-r.Context().Done():
 			cancel()
-			return
+			return nil
 		case <-check.C:
-			idle := now().Sub(time.Unix(0, p.activity.Load()))
-			limit := workLimit
-			if length != 0 && !p.bodyDone.Load() {
-				limit = readLimit // the body is not all read: the node stopped reading it
-			}
-			if idle > limit {
+			if silent() {
 				cancel()
-				linkErr(w, http.StatusGatewayTimeout, n.Name+" did not answer in time.")
-				return
+				linkErr(w, http.StatusGatewayTimeout, n.Name+" did not answer in time (a slow or lost connection between it and this hub). Try again.")
+				return nil
 			}
 		}
 	}
@@ -644,24 +687,30 @@ func (h *Hub) Forward(w http.ResponseWriter, r *http.Request, nodeID, path strin
 		case b := <-p.data:
 			if !write(b) {
 				cancel()
-				return
+				return nil
 			}
 		case <-p.end:
 			for {
 				select {
 				case b := <-p.data:
 					if !write(b) {
-						return
+						return nil
 					}
 				default:
-					return
+					return nil
 				}
 			}
 		case <-p.gone:
-			return
+			return ErrCut
 		case <-r.Context().Done():
 			cancel()
-			return
+			return nil
+		case <-check.C:
+			// a node that says it works on its requests, silent: the rest of the answer is lost
+			if quiet() {
+				cancel()
+				return ErrCut
+			}
 		}
 	}
 }

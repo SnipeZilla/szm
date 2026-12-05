@@ -270,24 +270,68 @@ function copyText(t) {
  * API
  * =============================================================================================================== */
 
-async function api(method, url, body) {
+// api calls the manager. A call is never waited for forever: on a slow connection, or one that died without saying so
+// (Wi-Fi, a phone, a router), what waits for it (a folder, a button, the pointer) would wait until the page is
+// reloaded. A read gets 30 s and is asked once more when the connection failed; a change gets 2 min and is not sent
+// twice. opts: timeout (ms, 0: as long as it takes: a paste copies before it answers), retry (more tries of a read).
+async function api(method, url, body, opts) {
+  opts = opts || {};
+  const read = method === 'GET';
+  const limit = opts.timeout != null ? opts.timeout : read ? 30000 : 120000;
+  let tries = 1 + (opts.retry != null ? opts.retry : read ? 1 : 0);
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      return await apiOnce(method, machineURL(url), body, limit);
+    } catch (e) {
+      if (--tries <= 0 || !e.net) {
+        if (e.late) e.message = 'No answer from the manager in ' + Math.round((Date.now() - t0) / 1000) + ' s: the connection is slow or was cut.' + (read ? ' Try again.' : ' It may have been done anyway: check before doing it again.');
+        throw e;
+      }
+      await new Promise(r => setTimeout(r, 800)); // the connection failed: once more, a moment later
+    }
+  }
+}
+
+// netError: the call got no answer (e.net: asking again may work; e.late: none in its time)
+function netError(late) {
+  const e = new Error(late ? 'No answer from the manager in time: the connection is slow or was cut.'
+    : 'The manager does not answer: the connection was cut, or the manager is not running.');
+  e.net = true;
+  e.late = late;
+  return e;
+}
+
+async function apiOnce(method, url, body, limit) {
   const init = { method, headers: { 'X-SZM': '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  url = machineURL(url);
-  let r;
+  const ctl = new AbortController();
+  init.signal = ctl.signal;
+  let late = false;
+  const timer = limit ? setTimeout(() => { late = true; ctl.abort(); }, limit) : 0;
+  let r, text;
   try {
     r = await fetch(url, init);
+    text = await r.text(); // the whole answer within the time too: one cut halfway is not waited for either
   } catch (e) {
-    throw new Error('The manager does not answer. Is it running?');
+    throw netError(late);
+  } finally {
+    clearTimeout(timer);
   }
   let data = null;
-  try { data = await r.json(); } catch (e) { /* empty */ }
+  if (text) {
+    try { data = JSON.parse(text); } catch (e) {
+      if (r.ok) { const ce = new Error('The answer of the manager was cut short (the connection?). Try again.'); ce.net = method === 'GET'; throw ce; }
+    }
+  }
   if (r.status === 401 && url !== 'api/login') {
     showLogin();
-    throw new Error('Please sign in.');
+    const se = new Error('Please sign in.');
+    se.status = 401;
+    throw se;
   }
   if (!r.ok) {
     let msg = data && data.error;
@@ -298,8 +342,22 @@ async function api(method, url, body) {
     err.data = data;
     throw err;
   }
+  if (!S.live) nudgeLive(); // an answer came: the connection works again
   return data;
 }
+
+// stallGuard: an upload (XMLHttpRequest) that moves no more for 90 s is let go, rather than showing its bar forever
+// (a connection that died says nothing): xhr.stalled is then set before its abort. Once all of it is sent, its
+// answer is waited for up to 5 min (a big archive is unpacked first).
+function stallGuard(xhr) {
+  let t = 0;
+  const arm = ms => { clearTimeout(t); t = setTimeout(() => { xhr.stalled = true; xhr.abort(); }, ms); };
+  xhr.upload.addEventListener('progress', () => arm(90000));
+  xhr.upload.addEventListener('load', () => arm(300000));
+  xhr.addEventListener('loadend', () => clearTimeout(t));
+  arm(90000);
+}
+const STALLED = 'Upload stopped: nothing went through for 90 s (the connection is slow or was cut). Try again.';
 
 // Shows the error of a failed call
 async function run(fn, okText) {
@@ -513,8 +571,9 @@ let stream = null;
 function logoImg(cls) { return h('img', { src: 'logo.svg', class: cls || 'logo', alt: '' }); }
 
 function showLogin() {
-  if (stream) { stream.close(); stream = null; }
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; S.polling = false; }
+  stopLive();
+  S.polling = false;
+  livePaused = false;
   S.user = null;
   api('GET', 'api/hello').then(hello => {
     if (hello.user) { S.user = hello.user; boot(); return; }
@@ -590,6 +649,7 @@ const shell = {};
 
 function boot() {
   api('GET', 'api/state').then(st => {
+    bootTries = 0;
     applyState(st);
     S.games = st.games;
     S.gamesBy = Object.fromEntries(st.games.map(g => [g.key, g]));
@@ -599,8 +659,22 @@ function boot() {
     buildShell();
     connect();
     route();
-  }).catch(e => { if (e.message !== 'Please sign in.') toast(e.message, 'bad'); });
+  }).catch(e => {
+    if (e.status === 401) return; // the sign-in page shows
+    // No answer (a slow or cut connection, the manager starting): the page asks again by itself, sooner first
+    const wait = Math.min(30, 3 * 2 ** bootTries++);
+    let left = wait;
+    const note = h('div', { class: 'muted' });
+    const say = () => { note.textContent = e.message + ' Trying again in ' + left + ' s…'; };
+    say();
+    const timer = setInterval(() => { if (--left <= 0) { clearInterval(timer); boot(); } else say(); }, 1000);
+    shell.view = null;
+    swap($('#app'), h('div', { class: 'login' }, h('div', { class: 'panel box' }, logoImg(),
+      h('h1', null, brandName(), ' Server Manager'), note,
+      h('button', { class: 'btn primary', type: 'button', style: 'margin-top:16px', onclick: () => { clearInterval(timer); boot(); } }, icon('refresh'), 'Try again now'))));
+  });
 }
+let bootTries = 0;
 
 // staleUI: the manager was updated while this page was open: its code is the old one
 function staleUI(ui) {
@@ -642,60 +716,216 @@ function onState(st) {
 function onLog(ev) {
   S.events.unshift(ev);
   if (S.events.length > 300) S.events.length = 300;
+  afterLog(ev, false);
+}
+
+function afterLog(ev, quiet) {
   if (/^games\.json (changed|is right)/.test(ev.text)) api('GET', 'api/state').then(applyState).catch(() => {}); // the games, everywhere
   if (view && view.onEvent) view.onEvent(ev);
-  if (['crash', 'failed', 'error'].includes(ev.kind)) toast((ev.name ? ev.name + ': ' : '') + ev.text, 'bad');
+  if (!quiet && ['crash', 'failed', 'error'].includes(ev.kind)) toast((ev.name ? ev.name + ': ' : '') + ev.text, 'bad');
 }
 
-// When a proxy in front (IIS with response buffering on) holds the live stream back, nothing arrives: the page then
-// asks every few seconds instead. Slower, but everything works.
-let pollTimer = null;
-function startPolling() {
-  if (pollTimer) return;
+// addEvents: the events of a state the page asked for (newest first) that it does not have yet, put in their place.
+// quiet: they are from a while ago (after a gap): the bad ones are not said again in toasts (Activity has them).
+function addEvents(list, quiet) {
+  const key = e => e.time + '\n' + (e.server || '') + '\n' + e.text;
+  const have = new Set(S.events.map(key));
+  const fresh = (list || []).filter(e => !have.has(key(e))).reverse();
+  if (!fresh.length) return;
+  S.events = fresh.slice().reverse().concat(S.events);
+  S.events.sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
+  if (S.events.length > 300) S.events.length = 300;
+  fresh.forEach(ev => afterLog(ev, quiet));
+}
+
+/* ----- the live updates ----- */
+// The servers, the machines and the activity come by a stream (Server-Sent Events) the manager keeps open: the state
+// when it changes, a ping after 15 s without anything. It is looked after, as a console's is:
+//   - silent for 40 s: the connection died without saying so (Wi-Fi, a phone, a router): opened again;
+//   - cut: opened again, at once first, then less often, every 15 s at most, for as long as it takes;
+//   - nothing at all through it, the first time (a proxy in front holding streams back, IIS with response buffering
+//     on, or one that spoils their compression): the page asks every 3 s instead, and tries the stream again now
+//     and then, without compression and with it in turn;
+//   - in the background for 2 minutes: let go (nothing shows; a hub's machines then send less often), taken back
+//     when the page shows again, with what happened meanwhile.
+const LIVE_SILENT = 40000;
+const LIVE_FIRST = 12000;
+const liveT = { silent: 0, first: 0, retry: 0, hide: 0 };
+let liveFails = 0;          // streams that failed in a row
+let liveEver = false;       // a stream gave something on this page: streams come through here
+let livePlain = false;      // the stream without compression (compressed, nothing came through)
+let liveDown = 0;           // since when the live updates are off (0: on)
+let livePaused = false;     // let go in the background
+let pollGen = 0;            // asking instead (S.polling): the loop that is the current one
+let liveOpened = 0;         // when the stream was opened
+
+function closeStream() {
   if (stream) { stream.close(); stream = null; }
-  S.polling = true;
-  const tick = async () => {
-    try {
-      const st = await api('GET', 'api/state');
-      S.live = true;
-      const newest = S.events.length ? new Date(S.events[0].time).getTime() : 0;
-      const fresh = (st.events || []).filter(e => new Date(e.time).getTime() > newest).reverse();
-      onState({ servers: st.servers, machine: st.machine });
-      fresh.forEach(onLog);
-    } catch (e) {
-      S.live = false;
-      updateTop();
-    }
-  };
-  pollTimer = setInterval(tick, 3000);
-  tick();
+  clearTimeout(liveT.silent); clearTimeout(liveT.first); clearTimeout(liveT.retry);
+  liveT.silent = liveT.first = liveT.retry = 0;
 }
 
-function connect() {
-  if (pollTimer) return;
-  if (stream) stream.close();
-  stream = new EventSource('api/stream');
-  let gotState = false;
-  const watchdog = setTimeout(() => { if (!gotState && stream) startPolling(); }, 9000);
-  stream.addEventListener('open', () => { S.live = true; updateTop(); });
-  stream.addEventListener('state', e => {
-    gotState = true;
-    clearTimeout(watchdog);
-    onState(JSON.parse(e.data));
-  });
-  stream.addEventListener('log', e => onLog(JSON.parse(e.data)));
-  stream.addEventListener('error', () => {
-    S.live = false;
-    updateTop();
-    if (stream.readyState === EventSource.CLOSED) {
-      // Session gone, or the manager restarted: check, then reconnect
-      setTimeout(() => api('GET', 'api/hello').then(hl => {
-        if (hl.ui && S.ui && hl.ui !== S.ui) staleUI(hl.ui); // it came back updated
-        if (hl.user) connect(); else showLogin();
-      }).catch(() => setTimeout(connect, 3000)), 2000);
-    }
+// stopLive: no more live updates (signed out); S.polling, the way they come here, is kept
+function stopLive() {
+  closeStream();
+  pollGen++;
+  clearTimeout(liveT.hide);
+  liveT.hide = 0;
+}
+
+// setLive says whether the updates come; when they come again after a gap, it gives the gap's start
+function setLive(on) {
+  if (on) {
+    const gap = liveDown;
+    liveDown = 0;
+    if (!S.live) { S.live = true; updateTop(); }
+    return gap;
+  }
+  if (!liveDown) liveDown = Date.now();
+  if (S.live) { S.live = false; updateTop(); }
+  return 0;
+}
+
+// catchUp: after a gap, what happened meanwhile (the events; the state comes by itself)
+let catching = false;
+function catchUp() {
+  if (catching) return;
+  catching = true;
+  api('GET', 'api/state?poll=1').then(st => addEvents(st.events, true)).catch(() => {}).finally(() => { catching = false; });
+}
+
+// connect opens the stream. trial: while the page asks instead, to see whether streams come through now
+function connect(trial) {
+  if (!S.user || livePaused) return;
+  closeStream();
+  let tried = !!trial;
+  liveOpened = Date.now();
+  const mine = stream = new EventSource('api/stream' + (livePlain ? '?plain=1' : ''));
+  const silent = () => {
+    clearTimeout(liveT.silent);
+    liveT.silent = setTimeout(() => { if (stream === mine && !tried) { setLive(false); retry(false); } }, LIVE_SILENT);
+  };
+  silent();
+  if (tried || !liveEver) {
+    liveT.first = setTimeout(() => {
+      if (stream !== mine) return;
+      // Nothing at all through it: a proxy in front holds streams back, or spoils their compression. The page asks
+      // instead, and tries the stream again now and then, without compression and with it in turn.
+      livePlain = !livePlain;
+      if (tried) { closeStream(); return; }
+      startPolling();
+      connect(true);
+    }, LIVE_FIRST);
+  }
+  const heard = () => {
+    if (stream !== mine) return false;
+    clearTimeout(liveT.first);
+    liveT.first = 0;
+    silent();
+    liveFails = 0;
+    liveEver = true;
+    if (tried) { tried = false; stopPolling(); } // it comes through now: the stream takes over
+    if (setLive(true)) catchUp();
+    return true;
+  };
+  mine.addEventListener('state', e => { if (heard()) onState(JSON.parse(e.data)); });
+  mine.addEventListener('log', e => { if (heard()) onLog(JSON.parse(e.data)); });
+  mine.addEventListener('ping', heard);
+  mine.addEventListener('error', () => {
+    if (stream !== mine) return;
+    if (tried) { closeStream(); return; }
+    setLive(false);
+    // A cut stream the browser opens again by itself; not one that got an error answer (signed out, the manager or
+    // the web server in front stopped): then the page does, once it knows the session is still there.
+    if (mine.readyState === EventSource.CLOSED) retry(true);
   });
 }
+
+// nudgeLive: a call got its answer while the live updates are off: the connection works again, the stream is opened
+// at once rather than at its next try (one opened a moment ago is given its chance)
+function nudgeLive() {
+  if (S.live || !S.user || !shell.view || livePaused || S.polling) return;
+  if (!liveT.retry && !(stream && Date.now() - liveOpened > 5000)) return;
+  liveFails = 0;
+  connect();
+}
+
+// retry opens the stream again: at once first, then less often (15 s at most). check: ask first whether the session is
+// still there (an error answer)
+function retry(check) {
+  closeStream();
+  const wait = [500, 2000, 4000, 8000][liveFails++] || 15000;
+  liveT.retry = setTimeout(() => {
+    liveT.retry = 0;
+    if (!check) { connect(); return; }
+    api('GET', 'api/hello').then(hl => {
+      if (hl.ui && S.ui && hl.ui !== S.ui) staleUI(hl.ui); // it came back updated
+      if (hl.user) connect(); else showLogin();
+    }).catch(() => retry(true));
+  }, wait);
+}
+
+// startPolling: no stream comes through here: the page asks every 3 s instead (one question at a time: on a slow
+// connection they do not pile up), and tries the stream again now and then.
+function startPolling() {
+  closeStream();
+  S.polling = true;
+  const gen = ++pollGen;
+  let trials = 0;
+  let nextTrial = Date.now() + 60000;
+  (async () => {
+    while (gen === pollGen) {
+      const t0 = Date.now();
+      try {
+        const st = await api('GET', 'api/state?poll=1', undefined, { timeout: 20000, retry: 0 });
+        if (gen !== pollGen) return;
+        setLive(true);
+        onState(st);
+        addEvents(st.events, false);
+      } catch (e) {
+        if (gen !== pollGen || e.status === 401) return;
+        setLive(false);
+      }
+      if (Date.now() > nextTrial && !stream && !livePaused) {
+        connect(true);
+        nextTrial = Date.now() + Math.min(600000, 120000 * ++trials);
+      }
+      await new Promise(r => setTimeout(r, Math.max(1000, 3000 - (Date.now() - t0))));
+    }
+  })();
+}
+
+function stopPolling() {
+  pollGen++;
+  S.polling = false;
+}
+
+// In the background for a while: let go; back with the page
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(liveT.hide);
+  liveT.hide = 0;
+  if (!S.user || !shell.view) return;
+  if (document.hidden) {
+    liveT.hide = setTimeout(() => {
+      if (!document.hidden) return;
+      livePaused = true;
+      closeStream();
+      pollGen++;
+      setLive(false);
+    }, 120000);
+    return;
+  }
+  if (!livePaused) return;
+  livePaused = false;
+  liveFails = 0;
+  if (S.polling) startPolling(); else connect();
+});
+// The browser says the network is back: at once, rather than at the next try
+window.addEventListener('online', () => {
+  if (!S.user || !shell.view || livePaused || S.live || S.polling) return;
+  liveFails = 0;
+  connect();
+});
 
 const NAV = [
   { href: '#/', label: 'Servers', icon: 'server', match: r => r[0] === '' || r[0] === 'server' || r[0] === 'new' },
@@ -1592,7 +1822,7 @@ function tabOverview(id) {
       netStat(v, up),
       sizeStat(),
       stat('Version', v.version || '—'),
-      stat('Restart', v.restart === 'never' ? 'Never' : v.restart === 'auto' ? 'After 24 h, when empty' : 'Daily ' + v.restart.replace('daily ', '')),
+      stat('Restart', v.restart === 'never' ? 'Never' : v.restart === 'auto' ? 'After 24 h' : 'Daily ' + v.restart.replace('daily ', '')),
       stat('Updates', (v.autoupdate ? 'Automatic' : 'Manual') + (v.update_mode === 'cache' ? ' · shared copy' : '')));
 
     const list = [];
@@ -1889,7 +2119,7 @@ function tabConsole(id) {
     while (gen === pollGen && !left()) {
       const t0 = performance.now();
       try {
-        const r = await api('GET', consoleURL + '?since=' + next + '&wait=20' + (epoch ? '&epoch=' + encodeURIComponent(epoch) : ''));
+        const r = await api('GET', consoleURL + '?since=' + next + '&wait=20' + (epoch ? '&epoch=' + encodeURIComponent(epoch) : ''), undefined, { timeout: 45000 }); // it waits up to 20 s for a line
         if (gen !== pollGen || dead) return;
         if (next < 0 || r.next < next || (r.epoch && epoch && r.epoch !== epoch)) reset(r.lines);
         else { missed(r.missed); addLines(r.lines); }
@@ -2082,9 +2312,15 @@ function trackPasteJob(id, cut, onDone) {
   const el = h('div', { class: 'job' }, h('div', { class: 'row', style: 'gap:10px' }, icon(cut ? 'scissors' : 'copy'), h('div', { class: 'grow', style: 'min-width:0' }, label), amount),
     h('div', { class: 'bar striped' }, bar));
   box.append(el);
+  let misses = 0;
   const tick = async () => {
     let j;
-    try { j = await api('GET', 'api/paste/jobs/' + encodeURIComponent(id)); } catch (e) { el.remove(); toast(e.message, 'bad'); return; }
+    try { j = await api('GET', 'api/paste/jobs/' + encodeURIComponent(id)); misses = 0; } catch (e) {
+      // no answer (the connection): the copy goes on without the page, which asks again; a job the manager does not
+      // know (any more) ends here
+      if (e.net && ++misses < 10) { amount.textContent = 'Reconnecting…'; setTimeout(tick, 3000); return; }
+      el.remove(); if (!box.children.length) box.remove(); toast(e.message, 'bad'); return;
+    }
     label.textContent = (cut ? 'Moving' : 'Copying') + ' from ' + j.from + ' to ' + j.to;
     const pct = j.total ? Math.min(100, j.done / j.total * 100) : 0;
     bar.style.width = Math.max(2, pct).toFixed(1) + '%';
@@ -2170,8 +2406,10 @@ function fileBrowser(base, key, rootLabel, opts) {
       if (moved && zone.getBoundingClientRect().top < 70) window.scrollTo(0, Math.max(0, window.scrollY + zone.getBoundingClientRect().top - 140));
     } catch (e) {
       if (seq !== loadSeq) return;
-      if (p) { path = ''; load(''); return; }
-      swap(tbody, h('tr', null, h('td', { colspan: '5' }, h('div', { class: 'empty' }, icon('folder'), h('p', null, e.message)))));
+      // a folder that is gone: its server's folder instead (not when the connection failed: the folder is kept)
+      if (p && !e.net && e.status !== 401) { path = ''; load(''); return; }
+      swap(tbody, h('tr', null, h('td', { colspan: '5' }, h('div', { class: 'empty' }, icon('folder'), h('p', null, e.message),
+        e.net ? h('button', { class: 'btn sm', type: 'button', onclick: () => load(p) }, icon('refresh'), 'Try again') : null))));
     } finally {
       waiting(-1);
       if (seq === loadSeq) zone.classList.remove('loading');
@@ -2325,7 +2563,7 @@ function fileBrowser(base, key, rootLabel, opts) {
     let r;
     const slow = setTimeout(() => toast((c.cut ? 'Moving' : 'Copying') + '…'), 700); // said only when it takes time
     try {
-      r = await api('POST', 'api/paste', { from: c.from, dir: c.dir, names: c.names, to: { kind: toPlace.kind, id: toPlace.id, machine: toPlace.machine || '' }, dest: toPath, cut: c.cut, conflict });
+      r = await api('POST', 'api/paste', { from: c.from, dir: c.dir, names: c.names, to: { kind: toPlace.kind, id: toPlace.id, machine: toPlace.machine || '' }, dest: toPath, cut: c.cut, conflict }, { timeout: 0 }); // on one machine it answers once all is copied
     } catch (e) { clearTimeout(slow); toast(e.message, 'bad'); return; }
     clearTimeout(slow);
     if (r.conflicts) {
@@ -2381,7 +2619,7 @@ function fileBrowser(base, key, rootLabel, opts) {
     const ok = await confirmBox('Delete ' + names.length + ' item' + (names.length > 1 ? 's' : '') + '?',
       (dirs ? dirs + ' folder' + (dirs > 1 ? 's' : '') + ' and everything in ' + (dirs > 1 ? 'them' : 'it') + ', ' : '') + 'This can not be undone.', 'Delete', true);
     if (!ok) return;
-    const r = await run(() => api('POST', base + '/delete', { paths: names.map(n => join(path, n)) }));
+    const r = await run(() => api('POST', base + '/delete', { paths: names.map(n => join(path, n)) }, { timeout: 600000 })); // a big folder takes a while
     if (!r) return;
     picked.clear();
     if (r.failed && r.failed.length) toast(r.deleted + ' deleted; not: ' + r.failed.join('; '), 'bad'); else toast(r.deleted + ' deleted.', 'ok');
@@ -2403,7 +2641,7 @@ function fileBrowser(base, key, rootLabel, opts) {
 
   async function deleteEntry(e) {
     const ok = await confirmBox('Delete ' + e.name + '?', e.dir ? 'The folder and everything in it are deleted. This can not be undone.' : 'The file is deleted. This can not be undone.', 'Delete', true);
-    if (ok && await run(() => api('DELETE', base + '/file?path=' + encodeURIComponent(join(path, e.name))), 'Deleted.')) load(path);
+    if (ok && await run(() => api('DELETE', base + '/file?path=' + encodeURIComponent(join(path, e.name)), undefined, { timeout: 600000 }), 'Deleted.')) load(path);
   }
 
   async function newFolder() {
@@ -2439,6 +2677,8 @@ function fileBrowser(base, key, rootLabel, opts) {
       if (xhr.status === 200) { toast(`Uploaded ${d.files ? d.files.length : items.length} file(s).`, 'ok'); load(path); } else toast(d.error || 'Upload failed.', 'bad');
     };
     xhr.onerror = () => { clear(upl); toast('Upload failed.', 'bad'); };
+    xhr.onabort = () => { clear(upl); if (xhr.stalled) toast(STALLED, 'bad'); };
+    stallGuard(xhr);
     xhr.send(fd);
   }
 
@@ -3211,7 +3451,7 @@ function serverForm(f, g, isNew, onChange) {
   const restartTime = bindText(f, 'restart_time', { placeholder: 'HH:MM' });
   const timeField = field('Restart time', restartTime, 'Empty: the manager\'s time.');
   const showTime = () => { timeField.style.display = (f.restart === 'daily' || (f.restart === '' && false)) ? '' : 'none'; };
-  const restartSel = bindSelect(f, 'restart', [['', 'Manager default'], ['daily', 'Every day at a time'], ['auto', 'After 24 h, when empty'], ['never', 'Never']], showTime);
+  const restartSel = bindSelect(f, 'restart', [['', 'Manager default'], ['daily', 'Every day at a time'], ['auto', 'After 24 h'], ['never', 'Never']], showTime);
   showTime();
   const goldsrc = g.engine === 'goldsrc';
   const other = g.engine === 'other'; // Rust, 7 Days to Die…: their command line says it all
@@ -3336,7 +3576,7 @@ function deleteServerFiles(v) {
   const name = h('input', { type: 'text', placeholder: 'delete', spellcheck: false, autocomplete: 'off' });
   const ok = h('button', { class: 'btn danger', disabled: true, onclick: async () => {
     ok.disabled = true;
-    if (await run(() => api('DELETE', 'api/servers/' + encodeURIComponent(v.id) + '?files=1'), v.name + ' removed: its folder is being deleted.')) {
+    if (await run(() => api('DELETE', 'api/servers/' + encodeURIComponent(v.id) + '?files=1', undefined, { timeout: 600000 }), v.name + ' removed: its folder is being deleted.')) {
       m.close();
       location.hash = '#/';
     } else ok.disabled = false;
@@ -3363,7 +3603,7 @@ async function removeServer(v) {
     confirmWrap);
   if (!await confirmBox('Remove ' + v.name + '?', body, 'Remove', true)) return;
   if (delFiles.checked && confirmName.value.trim() !== v.name) { toast('The name did not match: nothing was removed.', 'bad'); return; }
-  if (await run(() => api('DELETE', 'api/servers/' + encodeURIComponent(v.id) + (delFiles.checked ? '?files=1' : '')), v.name + ' removed.')) location.hash = '#/';
+  if (await run(() => api('DELETE', 'api/servers/' + encodeURIComponent(v.id) + (delFiles.checked ? '?files=1' : ''), undefined, { timeout: 600000 }), v.name + ' removed.')) location.hash = '#/';
 }
 
 /* ---------- Activity of a server ---------- */
@@ -4440,6 +4680,8 @@ function pageAddons() {
         if (xhr.status === 200) { toast(`${file.name}: ${d.files} files written in ${p.name}` + (d.kept ? `, ${d.kept} kept as they were.` : '.'), 'ok'); load(); } else toast(d.error || 'Upload failed.', 'bad');
       };
       xhr.onerror = () => { t.remove(); toast('Upload failed.', 'bad'); };
+      xhr.onabort = () => { t.remove(); if (xhr.stalled) toast(STALLED, 'bad'); };
+      stallGuard(xhr);
       xhr.send(fd);
     });
   }
@@ -4900,7 +5142,7 @@ function pageSettings(start) {
             h('div', { class: 'wide row wrap' }, h('button', { class: 'btn', type: 'button', onclick: async () => {
               swap(result, h('span', { class: 'muted small' }, 'Testing…'));
               try {
-                const res = await api('POST', 'api/offsite/test', { kind: o.kind, target: o.target || '' });
+                const res = await api('POST', 'api/offsite/test', { kind: o.kind, target: o.target || '' }, { timeout: 300000 });
                 swap(result, h('div', { class: 'note ok' }, res.message));
               } catch (e) { swap(result, h('div', { class: 'note bad' }, e.message)); }
             } }, icon('check'), 'Test'), result)));
@@ -4912,7 +5154,7 @@ function pageSettings(start) {
       if (!rc) { swap(rcBox, h('div', { class: 'muted small', style: 'margin-top:12px' }, 'Looking for rclone…')); return; }
       const dl = h('button', { class: 'btn' + (rc.path ? '' : ' primary'), type: 'button', onclick: async () => {
         dl.disabled = true; swap(dl, icon('download'), 'Downloading…');
-        try { rc = await api('POST', 'api/rclone'); toast('rclone is ready.', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+        try { rc = await api('POST', 'api/rclone', undefined, { timeout: 600000 }); toast('rclone is ready.', 'ok'); } catch (e) { toast(e.message, 'bad'); }
         drawOffsite();
       } }, icon('download'), rc.path ? 'Download again' : 'Download rclone');
       const cmd = q(rc.path || rc.local) + ' config --config ' + q(rc.config);
@@ -4987,7 +5229,7 @@ function pageSettings(start) {
       card('restarts', 'A fresh start every day keeps long-running servers healthy. A server can say otherwise in its settings.',
         h('div', { class: 'formgrid' },
           h('div', { class: 'wide row wrap' }, restartSeg, timeInp),
-          h('div', { class: 'wide' }, bindCheck(st.restart, 'only_empty', 'Only when nobody plays', 'Daily: waits for the server to be empty, up to 12 hours after the time.')),
+          h('div', { class: 'wide' }, bindCheck(st.restart, 'only_empty', 'Only when nobody plays', 'Waits for the server to be empty, 6 hours at most. Then the players are warned and it restarts anyway.')),
           field('Warn players for (seconds)', num(st.restart, 'warn_seconds', { min: 0 })))),
       card('updates', 'The manager asks Steam whether each game is up to date.',
         h('div', { class: 'formgrid' },
@@ -5046,7 +5288,7 @@ function pageSettings(start) {
           } }, icon('folder'), 'Browse'),
           h('button', { class: 'btn primary', type: 'button', onclick: async () => {
             if (!importPath.value.trim()) return;
-            const rep = await run(() => api('POST', 'api/import', { path: importPath.value.trim() }));
+            const rep = await run(() => api('POST', 'api/import', { path: importPath.value.trim() }, { timeout: 300000 }));
             if (!rep) return;
             const body = h('div', { class: 'col' },
               h('div', null, h('b', null, (rep.Added || []).length + ' servers imported')),

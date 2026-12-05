@@ -32,7 +32,9 @@ type Client struct {
 	// Log: its events go to the hub.
 	Log *events.Log
 
-	http *http.Client
+	http       *http.Client
+	pieces     *http.Client  // the pieces of the answers: the hub takes one when the browser has room for it
+	aliveEvery time.Duration // how often it says it still works on a request (keepAlive)
 
 	mu      sync.Mutex
 	status  Status
@@ -66,11 +68,19 @@ type Status struct {
 	Error     string    `json:"error,omitempty"`
 }
 
+// How long the node waits for the hub to answer a request (headerWait), and a piece of an answer (pieceWait: the hub
+// answers it once it could pass it on, up to 2 minutes when the browser takes it slowly, a big download on a slow
+// connection).
+var headerWait, pieceWait = 30 * time.Second, 3 * time.Minute
+
 // NewClient prepares the node side; Run starts it.
 func NewClient(st *Store) *Client {
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: netcount.DialContext, ResponseHeaderTimeout: headerWait,
+		IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8, TLSHandshakeTimeout: 15 * time.Second}
+	pt := tr.Clone()
+	pt.ResponseHeaderTimeout = pieceWait
 	return &Client{st: st, cancels: map[string]context.CancelFunc{}, evSig: make(chan struct{}, 1), wake: make(chan struct{}, 1),
-		http: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: netcount.DialContext, ResponseHeaderTimeout: 30 * time.Second,
-			IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8, TLSHandshakeTimeout: 15 * time.Second}}}
+		http: &http.Client{Transport: tr}, pieces: &http.Client{Transport: pt}, aliveEvery: aliveEvery}
 }
 
 // Status gives how the link goes.
@@ -218,7 +228,9 @@ func (c *Client) newRequest(ctx context.Context, hl HubLink, method, path string
 func (c *Client) session(ctx context.Context, hl HubLink) error {
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	resp, err := c.http.Do(c.newRequest(sctx, hl, http.MethodGet, "api/link/feed", nil))
+	feed := c.newRequest(sctx, hl, http.MethodGet, "api/link/feed", nil)
+	feed.Header.Set("X-Link-Alive", "1") // it says, while it works on a request, that it does (keepAlive)
+	resp, err := c.http.Do(feed)
 	if err != nil {
 		return fmt.Errorf("the hub (%s) could not be reached: %v", hl.URL, err)
 	}
@@ -350,6 +362,7 @@ func (c *Client) serve(ctx context.Context, hl HubLink, r request) {
 		c.mu.Unlock()
 	}()
 	rw := newResponder(rctx, c, hl, r.ID, cancel)
+	go c.keepAlive(rctx, hl, r.ID, rw.done, cancel)
 	if !strings.HasPrefix(r.Path, "/api/") || strings.HasPrefix(r.Path, "/api/link/") {
 		rw.Header().Set("Content-Type", "application/json; charset=utf-8")
 		rw.WriteHeader(http.StatusForbidden)
@@ -392,6 +405,37 @@ func (c *Client) serve(ctx context.Context, hl HubLink, r request) {
 		lb.rc.Close()
 	}
 	rw.finish()
+}
+
+// aliveEvery: how often the node tells the hub it still works on a request (the hub gives up after its aliveLimit).
+var aliveEvery = 15 * time.Second
+
+// keepAlive tells the hub, every aliveEvery until the answer is all sent, that this node still works on a request:
+// the hub can then give up soon on one it hears nothing of (the request or its answer lost on a bad connection),
+// rather than have the browser wait. A hub that no longer waits for it (410) has it stopped.
+func (c *Client) keepAlive(ctx context.Context, hl HubLink, id string, done <-chan struct{}, stop context.CancelFunc) {
+	t := time.NewTicker(c.aliveEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-t.C:
+		}
+		actx, cancel := context.WithTimeout(ctx, c.aliveEvery)
+		resp, err := c.http.Do(c.newRequest(actx, hl, http.MethodPost, "api/link/res/"+id+"?alive=1", nil))
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		cancel()
+		if err == nil && resp.StatusCode == http.StatusGone {
+			stop()
+			return
+		}
+	}
 }
 
 // lazyBody fetches an upload from the hub when the handler first reads it.
@@ -534,16 +578,20 @@ func (w *responder) sender() {
 		if end {
 			path += "?end=1"
 		}
-		req := w.c.newRequest(context.WithoutCancel(w.ctx), w.hl, http.MethodPost, path, bytes.NewReader(piece))
+		// (not ended with the request: its last piece goes once the handler is done; bounded all the same, a dead
+		// connection does not hold it forever)
+		pctx, pcancel := context.WithTimeout(context.WithoutCancel(w.ctx), 10*time.Minute)
+		req := w.c.newRequest(pctx, w.hl, http.MethodPost, path, bytes.NewReader(piece))
 		req.Header.Set("Content-Type", "application/octet-stream")
 		if head != "" {
 			req.Header.Set("X-Link-Head", head)
 		}
-		resp, err := w.c.http.Do(req)
+		resp, err := w.c.pieces.Do(req)
 		if err == nil {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
+		pcancel()
 		if err != nil || resp.StatusCode >= 300 {
 			// the browser left, or the hub is gone: the handler stops
 			w.mu.Lock()

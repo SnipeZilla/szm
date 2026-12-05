@@ -168,6 +168,8 @@ func (m *Manager) launch(i *Instance, s config.Server, g *games.Game) error {
 	} else if changed {
 		m.Log.Add(events.Info, s.ID, s.Name, "Metamod added back to gameinfo.gi")
 	}
+	m.fixPluginVDFs(nil, s, g, nil) // Left 4 Dead: the path through its game folder, in addons/metamod.vdf
+	m.restoreMetamodPlugins(s, g)   // sourcemod.vdf… back in addons/metamod, when it is gone
 	m.openConsole(i, s, g, false)
 	m.newConfig(i, s, g)
 	m.setRconConfig(i, s, g)
@@ -1076,7 +1078,7 @@ func (m *Manager) copyFromCache(ctx context.Context, i *Instance, s config.Serve
 	i.say(fmt.Sprintf("[copy] %s → %s", src, s.InstallDir))
 	i.setStage("")
 	started := time.Now()
-	st, err := copyTree(ctx, src, s.InstallDir, excl, false, func(done, copied, total int64) {
+	st, err := copyTree(ctx, src, s.InstallDir, excl, nil, false, func(done, copied, total int64) {
 		p := &steam.Progress{Label: "copy", State: "Copying files from the shared copy", Done: done, Total: total, Started: started.Unix()}
 		if total > 0 {
 			p.Percent = float64(done) * 100 / float64(total)
@@ -1144,6 +1146,7 @@ func ExcludeMatcher(patterns []string) func(rel string) bool {
 // CopyStats says what a copy did.
 type CopyStats struct {
 	Copied, Same, Kept, Failed int
+	Skipped                    int // left out (the 64-bit files of an addon, for a 32-bit server)
 	Bytes                      int64
 	Errors                     []string // the first ones
 }
@@ -1151,18 +1154,19 @@ type CopyStats struct {
 // CopyTree copies the files of src into dst that differ (size or time). Excluded files are copied only when dst
 // does not have them yet. steamcmd's own folder is left out.
 func CopyTree(ctx context.Context, src, dst string, isExcluded func(rel string) bool) (CopyStats, error) {
-	return copyTree(ctx, src, dst, isExcluded, false, nil)
+	return copyTree(ctx, src, dst, isExcluded, nil, false, nil)
 }
 
 // KeepTree is CopyTree for an addons push: an excluded folder dst already has is left as it is, nothing goes in
-// it (a plugin removed from addons/sourcemod/plugins does not come back); one it does not have yet is copied.
-func KeepTree(ctx context.Context, src, dst string, isExcluded func(rel string) bool) (CopyStats, error) {
-	return copyTree(ctx, src, dst, isExcluded, true, nil)
+// it (a plugin removed from addons/sourcemod/plugins does not come back); one it does not have yet is copied. skip,
+// when given: the files and folders not copied at all (the 64-bit files of an addon, for a 32-bit server).
+func KeepTree(ctx context.Context, src, dst string, isExcluded, skip func(rel string) bool) (CopyStats, error) {
+	return copyTree(ctx, src, dst, isExcluded, skip, true, nil)
 }
 
 // copyTree copies; progress, when given, hears how far it is: bytes done (copied, or found up to date), bytes
 // copied, out of the total (a few times a second).
-func copyTree(ctx context.Context, src, dst string, isExcluded func(rel string) bool, wholeDirs bool, progress func(done, copied, total int64)) (CopyStats, error) {
+func copyTree(ctx context.Context, src, dst string, isExcluded, skip func(rel string) bool, wholeDirs bool, progress func(done, copied, total int64)) (CopyStats, error) {
 	var st CopyStats
 	if _, err := os.Stat(src); err != nil {
 		return st, fmt.Errorf("the shared copy is missing: %w", err)
@@ -1219,6 +1223,23 @@ func copyTree(ctx context.Context, src, dst string, isExcluded func(rel string) 
 			return nil
 		}
 		target := filepath.Join(dst, rel)
+		if skip != nil && skip(rel) {
+			// left out, and its files counted as done
+			filepath.WalkDir(path, func(_ string, e fs.DirEntry, err error) error {
+				if err == nil && e.Type().IsRegular() {
+					st.Skipped++
+					if info, err := e.Info(); err == nil {
+						done += info.Size()
+					}
+				}
+				return nil
+			})
+			tell(false)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			if wholeDirs && isExcluded(rel) {
 				if ti, err := os.Stat(target); err == nil && ti.IsDir() {

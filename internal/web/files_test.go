@@ -178,3 +178,25 @@ func TestUserScope(t *testing.T) {
 		t.Error("elsewhere")
 	}
 }
+
+// What Activity says of a delete: the folder named as one, several counted and named.
+func TestDeletedWhat(t *testing.T) {
+	for _, c := range []struct {
+		items []deleted
+		want  string
+	}{
+		{[]deleted{{"left4dead/addons/metamod", true}}, "the folder left4dead/addons/metamod"},
+		{[]deleted{{"left4dead/addons/metamod.vdf", false}}, "left4dead/addons/metamod.vdf"},
+		{[]deleted{{"left4dead/addons/metamod", true}, {"left4dead/addons/metamod.vdf", false}, {"left4dead/addons/a.cfg", false}},
+			"1 folder and 2 files in left4dead/addons: metamod, metamod.vdf, a.cfg"},
+		{[]deleted{{"left4dead/addons/metamod", true}, {"left4dead/addons/sourcemod", true}}, "2 folders in left4dead/addons: metamod, sourcemod"},
+		{[]deleted{{"left4dead/cfg/a.cfg", false}, {"left4dead/addons/b.cfg", false}}, "2 files: left4dead/cfg/a.cfg, left4dead/addons/b.cfg"},
+		{[]deleted{{"a.cfg", false}, {"b.cfg", false}}, "2 files: a.cfg, b.cfg"},
+		{[]deleted{{"l/1", false}, {"l/2", false}, {"l/3", false}, {"l/4", false}, {"l/5", false}, {"l/6", false}, {"l/7", false}, {"l/8", false}},
+			"8 files in l: 1, 2, 3, 4, 5, 6 and 2 more"},
+	} {
+		if got := deletedWhat(c.items); got != c.want {
+			t.Errorf("%q, want %q", got, c.want)
+		}
+	}
+}

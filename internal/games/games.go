@@ -64,8 +64,12 @@ type Game struct {
 	DefaultMap   string              `json:"default_map"`
 	DefaultMax   int                 `json:"default_maxplayers"`
 	Metamod      bool                `json:"metamod,omitempty"`
-	VersionFile  string              `json:"version_file,omitempty"`
-	ConsoleLog   string              `json:"console_log,omitempty"`
+	// MetamodGamePath: a Source game that loads Metamod (the plugins its addons/*.vdf name) only by a path through
+	// its game folder: ../left4dead/addons/metamod/bin/server, not the addons/metamod/bin/server of Metamod's
+	// package (Left 4 Dead). An addons push and each start write it so.
+	MetamodGamePath bool   `json:"metamod_game_path,omitempty"`
+	VersionFile     string `json:"version_file,omitempty"`
+	ConsoleLog      string `json:"console_log,omitempty"`
 	// ConsoleCapture: the server writes no console log of its own (CS2 ignores -condebug): the manager writes
 	// ConsoleLog for it, with what it prints (Linux), or what its console window shows (Windows).
 	ConsoleCapture bool     `json:"console_capture,omitempty"`

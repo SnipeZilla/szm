@@ -515,18 +515,27 @@ func (m *Manager) pushAddons(id, only, by string, warn bool, done func(error)) e
 		}
 		m.backupBefore(i, s, g, "before-addons")
 		dst := g.Path(s.InstallDir, g.GameDir)
+		// A 32-bit server gets no 64-bit file; a plugin's .vdf it has with the path its game needs is kept
+		skip := pushSkip(s, g)
+		vdfs, right := planVDFs(s, g, dirs, skip)
+		kept := func(rel string) bool { return keep(rel) || right[strings.ToLower(filepath.ToSlash(rel))] }
 		total := CopyStats{}
 		for k, src := range dirs {
 			i.say(fmt.Sprintf("[addons] %s → %s", pkgs[k], dst))
 			var st CopyStats
-			st, err = KeepTree(ctx, src, dst, keep)
-			i.say(fmt.Sprintf("[addons] %s: %d files copied (%s), %d already up to date, %d kept as the server has them", pkgs[k], st.Copied, fmtBytes(st.Bytes), st.Same, st.Kept))
+			st, err = KeepTree(ctx, src, dst, kept, skip)
+			line := fmt.Sprintf("[addons] %s: %d files copied (%s), %d already up to date, %d kept as the server has them", pkgs[k], st.Copied, fmtBytes(st.Bytes), st.Same, st.Kept)
+			if st.Skipped > 0 {
+				line += fmt.Sprintf(", %d 64-bit files left out (%s runs 32-bit)", st.Skipped, g.Short)
+			}
+			i.say(line)
 			for _, e := range st.Errors {
 				i.say("[addons] " + e)
 			}
 			total.Copied += st.Copied
 			total.Bytes += st.Bytes
 			total.Kept += st.Kept
+			total.Skipped += st.Skipped
 			total.Failed += st.Failed
 			if err == nil && st.Failed > 0 {
 				err = fmt.Errorf("%d files of %s could not be copied (first: %s)", st.Failed, pkgs[k], st.Errors[0])
@@ -538,10 +547,15 @@ func (m *Manager) pushAddons(id, only, by string, warn bool, done func(error)) e
 		if err != nil {
 			m.Log.Add(events.Error, s.ID, s.Name, "Addons: %v", err)
 		} else {
+			m.fixPluginVDFs(i, s, g, vdfs)
 			if _, perr := m.patchMetamod(s, g); perr != nil {
 				m.Log.Add(events.Error, s.ID, s.Name, "Metamod: %v", perr)
 			}
-			m.Log.Add(events.Updated, s.ID, s.Name, "Addons up to date (%s): %d files copied (%s), %d kept as the server has them (%s)", strings.Join(pkgs, ", "), total.Copied, fmtBytes(total.Bytes), total.Kept, fmtDur(time.Since(start)))
+			left := ""
+			if total.Skipped > 0 {
+				left = fmt.Sprintf(", %d 64-bit files left out", total.Skipped)
+			}
+			m.Log.Add(events.Updated, s.ID, s.Name, "Addons up to date (%s): %d files copied (%s), %d kept as the server has them%s (%s)", strings.Join(pkgs, ", "), total.Copied, fmtBytes(total.Bytes), total.Kept, left, fmtDur(time.Since(start)))
 		}
 		if running || desired {
 			if lerr := m.launch(i, s, g); lerr != nil {

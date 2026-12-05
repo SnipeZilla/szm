@@ -311,7 +311,7 @@ First, **keep the manager off the internet**: in Settings, set **Web interface a
            </rule>
          </rules>
        </rewrite>
-       <!-- Compression would hold back the live updates -->
+       <!-- IIS's compression would hold back the live updates (szm compresses its answers itself) -->
        <urlCompression doStaticCompression="false" doDynamicCompression="false" />
        <security>
          <requestFiltering>

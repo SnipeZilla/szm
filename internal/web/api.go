@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,6 +95,18 @@ func (s *Server) visible(u *User) []manager.View {
 }
 
 func (s *Server) state(w http.ResponseWriter, r *http.Request, u *User) error {
+	if r.URL.Query().Get("poll") != "" {
+		// a page that asks every few seconds (no stream comes through), or catches up after a gap: what changes
+		return writeJSON(w, map[string]any{
+			"servers":  s.allVisible(u),
+			"machine":  s.machineFor(u),
+			"machines": s.machines(u),
+			"ui":       uiVersion,
+			"crashes":  s.crashes24h(u),
+			"user":     s.me(u),
+			"events":   s.recent(u, 60),
+		})
+	}
 	return writeJSON(w, map[string]any{
 		"servers":  s.allVisible(u),
 		"machine":  s.machineFor(u),
@@ -275,6 +288,17 @@ func (s *Server) canSeeEvent(u *User, e events.Event) bool {
 }
 
 // stream sends the state of the servers every 2 s (when it changed) and the events as they come (Server-Sent Events).
+// The live stream of the page: its state at once, then when it changes (checked every 2 s), the events as they come,
+// and a ping after streamPing without anything (a page that hears nothing for longer knows its connection died
+// without saying so, and opens another). Compressed when the browser takes it (?plain=1: not, for a page whose
+// compressed stream did not come through): each state is then a few hundred bytes, as it is compressed against the
+// one before. A page that does not take what is sent for streamWrite is let go.
+var (
+	streamTick  = 2 * time.Second
+	streamPing  = 15 * time.Second
+	streamWrite = 30 * time.Second
+)
+
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, u *User) error {
 	fl, ok := w.(http.Flusher)
 	if !ok {
@@ -284,23 +308,53 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, u *User) error {
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no")
+	rc := http.NewResponseController(w)
+	defer rc.SetWriteDeadline(time.Time{}) // the connection may serve other requests after
+	var out io.Writer = w
+	var zw *gzip.Writer
+	if r.URL.Query().Get("plain") == "" && acceptsGzip(r) {
+		h.Set("Content-Encoding", "gzip")
+		h.Add("Vary", "Accept-Encoding")
+		zw, _ = gzip.NewWriterLevel(w, gzip.BestSpeed) // its own, for as long as the stream lasts
+		defer zw.Close()
+		out = zw
+	}
 	evs := s.M.Log.Subscribe()
 	defer s.M.Log.Unsubscribe(evs)
 	s.viewing(true)
 	defer s.viewing(false)
 
-	send := func(kind string, v any) bool {
-		b, _ := json.Marshal(v)
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, b); err != nil {
+	var sent time.Time
+	send := func(kind string, b []byte) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(streamWrite)) // not every writer has one: then none
+		if _, err := fmt.Fprintf(out, "event: %s\ndata: %s\n\n", kind, b); err != nil {
+			return false
+		}
+		if zw != nil && zw.Flush() != nil {
 			return false
 		}
 		fl.Flush()
+		sent = time.Now()
 		return true
 	}
 	var last []byte
-	tick := time.NewTicker(2 * time.Second)
+	state := func() bool {
+		st := map[string]any{"servers": s.allVisible(u), "machine": s.machineFor(u), "machines": s.machines(u), "ui": uiVersion,
+			"crashes": s.crashes24h(u), "user": s.me(u)} // (the user: their rights may have been changed)
+		b, _ := json.Marshal(st)
+		// Uptime of the manager changes every time: compare without it
+		cmp := bytes.ReplaceAll(b, []byte(`"uptime"`), nil)
+		if bytes.Equal(cmp, last) {
+			return true
+		}
+		last = cmp
+		return send("state", b)
+	}
+	if !state() {
+		return nil
+	}
+	tick := time.NewTicker(streamTick)
 	defer tick.Stop()
-	ping := 0
 	for {
 		select {
 		case <-r.Context().Done():
@@ -309,8 +363,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, u *User) error {
 			if !ok {
 				return nil
 			}
-			if s.canSeeEvent(u, e) && !send("log", e) {
-				return nil
+			if s.canSeeEvent(u, e) {
+				b, _ := json.Marshal(e)
+				if !send("log", b) {
+					return nil
+				}
 			}
 		case <-tick.C:
 			// The user may have been deleted or changed
@@ -319,21 +376,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, u *User) error {
 			} else {
 				u = nu
 			}
-			st := map[string]any{"servers": s.allVisible(u), "machine": s.machineFor(u), "machines": s.machines(u), "ui": uiVersion,
-				"crashes": s.crashes24h(u), "user": s.me(u)} // (the user: their rights may have been changed)
-			b, _ := json.Marshal(st)
-			// Uptime of the manager changes every time: compare without it
-			cmp := bytes.ReplaceAll(b, []byte(`"uptime"`), nil)
-			ping++
-			if bytes.Equal(cmp, last) && ping < 15 {
-				continue
-			}
-			ping = 0
-			last = cmp
-			if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", b); err != nil {
+			if !state() {
 				return nil
 			}
-			fl.Flush()
+			if time.Since(sent) >= streamPing && !send("ping", []byte("1")) {
+				return nil
+			}
 		}
 	}
 }
@@ -473,6 +521,7 @@ func (s *Server) consoleStream(w http.ResponseWriter, r *http.Request, u *User) 
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no")
 	rc := http.NewResponseController(w)
+	defer rc.SetWriteDeadline(time.Time{}) // the connection may serve other requests after
 	send := func(event string, lines []string, next int64) bool {
 		_ = rc.SetWriteDeadline(time.Now().Add(consoleWrite)) // not every writer has one (a hub's request): then none
 		var err error

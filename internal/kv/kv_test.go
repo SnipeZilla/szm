@@ -84,3 +84,37 @@ func TestDeleteMapGroup(t *testing.T) {
 		t.Fatalf("left: %v\n%s", names, out)
 	}
 }
+
+// A plugin's .vdf: its file read and replaced, the rest of the text as it was.
+func TestPluginFile(t *testing.T) {
+	metamod := "\"Plugin\"\n{\n\t\"file\"\t\"addons/metamod/bin/server\"\n}\n" // as Metamod:Source's package has it
+	if f, ok := PluginFile(metamod); !ok || f != "addons/metamod/bin/server" {
+		t.Fatal(f, ok)
+	}
+	out, ok := SetPluginFile(metamod, "../left4dead/addons/metamod/bin/server")
+	if !ok || out != "\"Plugin\"\n{\n\t\"file\"\t\"../left4dead/addons/metamod/bin/server\"\n}\n" {
+		t.Fatalf("%v %q", ok, out)
+	}
+	// written by hand: keys without quotes, a comment, Windows line ends and slashes
+	hand := "// mine\r\nPlugin\r\n{\r\n  file  \"..\\left4dead\\addons\\metamod\\bin\\server\" // L4D\r\n}\r\n"
+	if f, _ := PluginFile(hand); f != `..\left4dead\addons\metamod\bin\server` {
+		t.Fatal(f)
+	}
+	out, _ = SetPluginFile(hand, "../left4dead/addons/metamod/bin/server")
+	if out != "// mine\r\nPlugin\r\n{\r\n  file  \"../left4dead/addons/metamod/bin/server\" // L4D\r\n}\r\n" {
+		t.Fatalf("%q", out)
+	}
+	unquoted := "\"Plugin\" { \"file\" addons/x/bin/x }"
+	if out, ok := SetPluginFile(unquoted, "../tf/addons/x/bin/x"); !ok || out != "\"Plugin\" { \"file\" \"../tf/addons/x/bin/x\" }" {
+		t.Fatalf("%q", out)
+	}
+	// not a plugin's: nothing to change
+	for _, in := range []string{"", "\"Plugin\"\n{\n}\n", "\"Plugin\" { \"file\" }", "\"file\" \"addons/x\"", "\"Plugin\" { \"file\" { \"a\" \"b\" } }"} {
+		if _, ok := PluginFile(in); ok {
+			t.Errorf("%q has a file", in)
+		}
+		if out, ok := SetPluginFile(in, "x"); ok || out != in {
+			t.Errorf("%q changed: %q", in, out)
+		}
+	}
+}

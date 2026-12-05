@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -234,10 +235,11 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request, u *User) err
 	if err != nil || p == filepath.Clean(sv.InstallDir) {
 		return fail(http.StatusBadRequest, "Bad path.")
 	}
+	st, serr := os.Lstat(p)
 	if err := os.RemoveAll(p); err != nil {
 		return fail(http.StatusConflict, "%s", capitalize(err.Error()))
 	}
-	s.M.Log.Add(events.Info, sv.ID, sv.Name, "%s deleted %s", u.Name, relOf(sv.InstallDir, p))
+	s.M.Log.Add(events.Info, sv.ID, sv.Name, "%s deleted %s", u.Name, deletedWhat([]deleted{{relOf(sv.InstallDir, p), serr == nil && st.IsDir()}}))
 	if id := r.PathValue("id"); id != "" {
 		s.M.ForgetSize(id)
 	}
@@ -259,7 +261,7 @@ func (s *Server) deleteMany(w http.ResponseWriter, r *http.Request, u *User) err
 	if len(req.Paths) == 0 {
 		return fail(http.StatusBadRequest, "Nothing to delete.")
 	}
-	n, where := 0, ""
+	var gone []deleted
 	var failed []string
 	for _, rel := range req.Paths {
 		p, err := jail(sv.InstallDir, rel)
@@ -267,24 +269,81 @@ func (s *Server) deleteMany(w http.ResponseWriter, r *http.Request, u *User) err
 			failed = append(failed, rel+": bad path")
 			continue
 		}
+		st, serr := os.Lstat(p)
 		if err := os.RemoveAll(p); err != nil {
 			failed = append(failed, filepath.Base(p)+": "+err.Error())
 			continue
 		}
-		n++
-		where = relOf(sv.InstallDir, filepath.Dir(p))
+		gone = append(gone, deleted{relOf(sv.InstallDir, p), serr == nil && st.IsDir()})
 	}
-	if n > 0 {
-		in := ""
-		if where != "" {
-			in = " in " + where
-		}
-		s.M.Log.Add(events.Info, sv.ID, sv.Name, "%s deleted %d file%s%s", u.Name, n, map[bool]string{true: "", false: "s"}[n == 1], in)
+	if len(gone) > 0 {
+		s.M.Log.Add(events.Info, sv.ID, sv.Name, "%s deleted %s", u.Name, deletedWhat(gone))
 		if id := r.PathValue("id"); id != "" {
 			s.M.ForgetSize(id)
 		}
 	}
-	return writeJSON(w, map[string]any{"deleted": n, "failed": failed})
+	return writeJSON(w, map[string]any{"deleted": len(gone), "failed": failed})
+}
+
+// deleted is a file or folder a delete took away: its path in the root.
+type deleted struct {
+	rel string
+	dir bool
+}
+
+// deletedWhat says what a delete took away, for Activity: "the folder left4dead/addons/metamod",
+// "left4dead/addons/a.cfg", or for several "1 folder and 2 files in left4dead/addons: metamod, a.cfg, b.cfg" (the
+// first names only, when there are many).
+func deletedWhat(items []deleted) string {
+	if len(items) == 1 {
+		if items[0].dir {
+			return "the folder " + items[0].rel
+		}
+		return items[0].rel
+	}
+	folders, files := 0, 0
+	where := path.Dir(items[0].rel)
+	for _, it := range items {
+		if it.dir {
+			folders++
+		} else {
+			files++
+		}
+		if path.Dir(it.rel) != where {
+			where = ""
+		}
+	}
+	count := func(n int, what string) string {
+		if n == 1 {
+			return "1 " + what
+		}
+		return fmt.Sprintf("%d %ss", n, what)
+	}
+	var parts []string
+	if folders > 0 {
+		parts = append(parts, count(folders, "folder"))
+	}
+	if files > 0 {
+		parts = append(parts, count(files, "file"))
+	}
+	out := strings.Join(parts, " and ")
+	if where != "" && where != "." {
+		out += " in " + where
+	}
+	const most = 6
+	var names []string
+	for k, it := range items {
+		if k == most {
+			names[len(names)-1] += fmt.Sprintf(" and %d more", len(items)-most)
+			break
+		}
+		name := it.rel
+		if where != "" {
+			name = path.Base(it.rel)
+		}
+		names = append(names, name)
+	}
+	return out + ": " + strings.Join(names, ", ")
 }
 
 func (s *Server) mkdir(w http.ResponseWriter, r *http.Request, u *User) error {

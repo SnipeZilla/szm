@@ -889,32 +889,82 @@ func (m *Manager) schedule(i *Instance, s config.Server, g *games.Game) {
 	}
 
 	mode, at, onlyEmpty := m.restartRule(s)
+	r := restartDue(mode, at, onlyEmpty, now, since, players, lastDay)
+	if !r.waitUntil.IsZero() {
+		i.mu.Lock()
+		said := i.restartWaitSaid.Equal(r.waitUntil)
+		i.restartWaitSaid = r.waitUntil
+		i.mu.Unlock()
+		if !said {
+			m.Log.Add(events.Info, s.ID, s.Name, "%d player(s) on it: the scheduled restart waits for it to be empty, until %s at the latest",
+				players, r.waitUntil.Format("15:04"))
+		}
+	}
+	if r.markDay != "" {
+		m.markRestartDay(i, s, r.markDay)
+	}
+	if r.reason != "" {
+		m.Restart(s.ID, r.reason, "", true) // players are warned first
+	}
+}
+
+// restartWaitMax: how long a scheduled restart waits for the server to be empty ("Only when nobody plays"). Then the
+// players are warned and it restarts anyway.
+const restartWaitMax = 6 * time.Hour
+
+// restartPlan: what a running server's restart schedule asks for now.
+type restartPlan struct {
+	reason    string    // restart now, for this ("" not now)
+	markDay   string    // the day whose daily restart is done (made now, or not to be made)
+	waitUntil time.Time // waiting for the server to be empty, until then at the latest
+}
+
+// restartDue: is a running server's scheduled restart due? A daily restart is made at its time; one after 24 h when
+// it has run that long. With onlyEmpty, it waits for the server to be empty, restartWaitMax at most.
+func restartDue(mode, at string, onlyEmpty bool, now, since time.Time, players int, lastDay string) restartPlan {
 	switch mode {
 	case "daily":
 		h, mi, ok := config.ParseClock(at)
 		if !ok {
-			return
+			return restartPlan{}
 		}
 		today := now.Format("2006-01-02")
 		target := time.Date(now.Year(), now.Month(), now.Day(), h, mi, 0, 0, now.Location())
 		if lastDay == today || now.Before(target) {
-			return
+			return restartPlan{}
 		}
-		if since.After(target) || now.Sub(target) > 12*time.Hour {
-			// Started after today's time, or too late now: today is done
-			m.markRestartDay(i, s, today)
-			return
+		deadline := target.Add(restartWaitMax)
+		if since.After(target) || now.After(deadline.Add(time.Hour)) {
+			// Started after today's time, or the manager was not watching it then (it was not running): today is done.
+			// Not made late in the day, when the players are there: the next one is tomorrow.
+			return restartPlan{markDay: today}
 		}
 		if onlyEmpty && players > 0 {
-			return
+			if now.Before(deadline) {
+				return restartPlan{waitUntil: deadline}
+			}
+			return restartPlan{reason: fmt.Sprintf("daily restart: still %d player(s) on it after waiting %s", players, fmtHours(restartWaitMax)), markDay: today}
 		}
-		m.markRestartDay(i, s, today)
-		m.Restart(s.ID, "daily restart", "", true)
+		return restartPlan{reason: "daily restart", markDay: today}
 	case "auto":
-		if now.Sub(since) >= 24*time.Hour && players <= 0 {
-			m.Restart(s.ID, "running for 24 hours", "", true)
+		up := now.Sub(since)
+		if up < 24*time.Hour {
+			return restartPlan{}
 		}
+		if onlyEmpty && players > 0 {
+			if up < 24*time.Hour+restartWaitMax {
+				return restartPlan{waitUntil: since.Add(24*time.Hour + restartWaitMax)}
+			}
+			return restartPlan{reason: fmt.Sprintf("running for %s: still %d player(s) on it after waiting %s", fmtHours(up), players, fmtHours(restartWaitMax))}
+		}
+		return restartPlan{reason: "running for " + fmtHours(up)}
 	}
+	return restartPlan{}
+}
+
+// fmtHours: "6 h", "24 h", "54 h"
+func fmtHours(d time.Duration) string {
+	return fmt.Sprintf("%d h", int(d.Hours()))
 }
 
 func (m *Manager) markRestartDay(i *Instance, s config.Server, day string) {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -178,7 +179,9 @@ func (s *Server) remote(next http.Handler) http.Handler {
 				lu.Servers = append(lu.Servers, rest)
 			}
 		}
-		s.hub.Forward(w, r, node, path, lu)
+		if errors.Is(s.hub.Forward(w, r, node, path, lu), link.ErrCut) {
+			panic(http.ErrAbortHandler) // the browser sees a broken answer, not a whole one that is short
+		}
 	})
 }
 

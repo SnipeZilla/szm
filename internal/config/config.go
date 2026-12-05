@@ -43,9 +43,9 @@ type Settings struct {
 	} `json:"updates"`
 
 	Restart struct {
-		Mode        string `json:"mode"`         // "daily" at Time, "auto" after 24 h when empty, "never"
+		Mode        string `json:"mode"`         // "daily" at Time, "auto" after 24 h of running, "never"
 		Time        string `json:"time"`         // HH:MM, local time of the machine
-		OnlyEmpty   bool   `json:"only_empty"`   // daily: wait until the server is empty (at most 24 h past Time)
+		OnlyEmpty   bool   `json:"only_empty"`   // wait until the server is empty (6 h at most, then players are warned)
 		WarnSeconds int    `json:"warn_seconds"` // players are warned this long before a restart
 	} `json:"restart"`
 

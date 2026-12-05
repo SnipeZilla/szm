@@ -122,7 +122,7 @@ func TestKeepTree(t *testing.T) {
 	}
 	keep := ExcludeMatcher([]string{"addons/sourcemod/plugins", "addons/sourcemod/configs", "*.db"})
 	// a first push: the server has nothing, everything comes
-	st, err := KeepTree(context.Background(), src, dst, keep)
+	st, err := KeepTree(context.Background(), src, dst, keep, nil)
 	if err != nil || st.Copied != 6 {
 		t.Fatal(st, err)
 	}
@@ -133,7 +133,7 @@ func TestKeepTree(t *testing.T) {
 	for _, f := range []string{"plugins/admin.smx", "plugins/funcommands.smx", "plugins/new.smx", "configs/core.cfg", "configs/new.cfg", "bin/sm.so"} {
 		write(src, "addons/sourcemod/"+f, "v2 "+f)
 	}
-	st, err = KeepTree(context.Background(), src, dst, keep)
+	st, err = KeepTree(context.Background(), src, dst, keep, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestCopyProgress(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(src, "steamapps", "x.acf"), make([]byte, 5000), 0o644) // not copied, not counted
 	var last [3]int64
 	calls := 0
-	st, err := copyTree(context.Background(), src, dst, ExcludeMatcher(nil), false, func(done, copied, total int64) {
+	st, err := copyTree(context.Background(), src, dst, ExcludeMatcher(nil), nil, false, func(done, copied, total int64) {
 		last = [3]int64{done, copied, total}
 		calls++
 	})
@@ -170,7 +170,7 @@ func TestCopyProgress(t *testing.T) {
 		t.Fatal(last, calls)
 	}
 	// again: nothing to copy, all done at once
-	st, _ = copyTree(context.Background(), src, dst, ExcludeMatcher(nil), false, func(done, copied, total int64) { last = [3]int64{done, copied, total} })
+	st, _ = copyTree(context.Background(), src, dst, ExcludeMatcher(nil), nil, false, func(done, copied, total int64) { last = [3]int64{done, copied, total} })
 	if st.Same != 2 || last[0] != last[2] || last[1] != 0 {
 		t.Fatal(st, last)
 	}

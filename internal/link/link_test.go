@@ -78,8 +78,8 @@ func TestNodeID(t *testing.T) {
 	}
 }
 
-// a hub and a node, linked through real HTTP
-func linked(t *testing.T, nodeHandler http.Handler) (*Hub, *httptest.Server, *Client, func()) {
+// a hub and a node, linked through real HTTP (wrap: what is on the way to the hub)
+func linked(t *testing.T, nodeHandler http.Handler, wrap ...func(http.Handler) http.Handler) (*Hub, *httptest.Server, *Client, func()) {
 	t.Helper()
 	hst, _ := Open(t.TempDir())
 	hub := NewHub(hst)
@@ -90,9 +90,15 @@ func linked(t *testing.T, nodeHandler http.Handler) (*Hub, *httptest.Server, *Cl
 		if r.URL.RawQuery != "" {
 			path += "?" + r.URL.RawQuery
 		}
-		hub.Forward(w, r, "france", path, User{Name: "admin (US)", Rights: "a"})
+		if hub.Forward(w, r, "france", path, User{Name: "admin (US)", Rights: "a"}) == ErrCut {
+			panic(http.ErrAbortHandler)
+		}
 	})
-	srv := httptest.NewServer(mux)
+	var hh http.Handler = mux
+	for _, w := range wrap {
+		hh = w(hh)
+	}
+	srv := httptest.NewServer(hh)
 	_, code, err := hub.Add("France", srv.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -394,5 +400,111 @@ func TestPushWatched(t *testing.T) {
 	time.Sleep(600 * time.Millisecond)
 	if p3, _, _ := count(); p3-p2 > 1 {
 		t.Fatal("pushes after the page closed:", p3-p2)
+	}
+}
+
+// shortLimits makes the hub give up on a silent request, and the node say it works on one, in a moment.
+func shortLimits(t *testing.T) {
+	aliveLimit, aliveEvery, waitCheck = 400*time.Millisecond, 100*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { aliveLimit, aliveEvery, waitCheck = 45*time.Second, 15*time.Second, 5*time.Second })
+}
+
+// A request the node works on for long is waited for (the node says so); one whose answer was lost on the way is
+// not: the browser is told at once, not after workLimit.
+func TestLostAnswer(t *testing.T) {
+	shortLimits(t)
+	nm := http.NewServeMux()
+	nm.HandleFunc("GET /api/slow", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Second) // longer than aliveLimit
+		fmt.Fprint(w, "done")
+	})
+	nm.HandleFunc("GET /api/lost", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "never seen") })
+	// once lose is set, the answers going to the hub are lost on the way (a proxy failing them); the node's signs
+	// that it works on a request still go
+	var lose atomic.Bool
+	_, srv, _, stop := linked(t, nm, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if lose.Load() && strings.HasPrefix(r.URL.Path, "/api/link/res/") && r.URL.Query().Get("alive") == "" {
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	defer stop()
+
+	start := time.Now()
+	resp, err := http.Get(srv.URL + "/fwd/api/slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(b) != "done" {
+		t.Fatalf("slow: %d %q after %v", resp.StatusCode, b, time.Since(start))
+	}
+
+	lose.Store(true)
+	start = time.Now()
+	resp, err = http.Get(srv.URL + "/fwd/api/lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusGatewayTimeout || time.Since(start) > 5*time.Second {
+		t.Fatalf("lost: %d after %v", resp.StatusCode, time.Since(start))
+	}
+}
+
+// A big download read slowly by the browser goes through whole: the hub holds the node's pieces until there is
+// room, longer than the node waits for its other requests.
+func TestSlowReader(t *testing.T) {
+	headerWait = 300 * time.Millisecond
+	defer func() { headerWait = 30 * time.Second }()
+	big := bytes.Repeat([]byte("0123456789abcdef"), 4<<20) // 64 MB: more than the hub keeps and the sockets hold
+	nm := http.NewServeMux()
+	nm.HandleFunc("GET /api/big", func(w http.ResponseWriter, r *http.Request) { w.Write(big) })
+	_, srv, _, stop := linked(t, nm)
+	defer stop()
+	resp, err := http.Get(srv.URL + "/fwd/api/big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got bytes.Buffer
+	buf := make([]byte, 1<<20)
+	slept := false
+	for {
+		n, err := resp.Body.Read(buf)
+		got.Write(buf[:n])
+		if err != nil {
+			break
+		}
+		if !slept && got.Len() >= 2<<20 {
+			time.Sleep(time.Second) // the browser is slow for a while: the pieces wait at the hub
+			slept = true
+		}
+	}
+	if !bytes.Equal(got.Bytes(), big) {
+		t.Fatalf("got %d bytes of %d", got.Len(), len(big))
+	}
+}
+
+// When a node connects again, only the requests of its old connection end.
+func TestReconnectDropsOnlyOld(t *testing.T) {
+	st := must(Open(t.TempDir()))
+	h := NewHub(st)
+	old, cur := &conn{}, &conn{}
+	h.pend["a"] = &pending{node: "france", conn: old, gone: make(chan struct{})}
+	h.pend["b"] = &pending{node: "france", conn: cur, gone: make(chan struct{})}
+	h.dropPending("france", old)
+	select {
+	case <-h.pend["a"].gone:
+	default:
+		t.Fatal("the old connection's request goes on")
+	}
+	select {
+	case <-h.pend["b"].gone:
+		t.Fatal("the new connection's request ended")
+	default:
 	}
 }

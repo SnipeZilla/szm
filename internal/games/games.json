@@ -1,5 +1,5 @@
 {
-  "_comment": "Games the manager can install and run. Copy this file next to szm.exe as games.json to add or change one: an entry there replaces the built-in one with the same key. engine: goldsrc, source or source2. appid: the game on Steam (version check, artwork); server_appid: the dedicated server steamcmd installs. game: the mod folder (-game). exe: the server program, the first that exists is used. args: the default command line ({game} {ip} {port} {maxplayers} {map} are filled in; an option whose value is empty is left out). version_file: where steam.inf is. console_log: where -condebug writes the console. config: the main config file. maps: where the maps are, and their extensions. icon: a picture of the web interface (internal/web/static/games/<icon>.png, the icons of HLstatsZ).",
+  "_comment": "Games the manager can install and run. Copy this file next to szm.exe as games.json to add or change one: an entry there replaces the built-in one with the same key. engine: goldsrc, source or source2. appid: the game on Steam (version check, artwork); server_appid: the dedicated server steamcmd installs. game: the mod folder (-game). exe: the server program, the first that exists is used. args: the default command line ({game} {ip} {port} {maxplayers} {map} are filled in; an option whose value is empty is left out). version_file: where steam.inf is. console_log: where -condebug writes the console. config: the main config file. maps: where the maps are, and their extensions. icon: a picture of the web interface (internal/web/static/games/<icon>.png, the icons of HLstatsZ). metamod_game_path: a Source game that loads Metamod (its addons/*.vdf) only by a path through its folder, ../left4dead/addons/metamod/bin/server: an addons push and each start write it so.",
   "games": {
     "cs16": {
       "name": "Counter-Strike 1.6", "short": "CS 1.6", "icon": "cstrike", "engine": "goldsrc", "appid": 10, "server_appid": 90,
@@ -75,13 +75,13 @@
     },
     "l4d": {
       "name": "Left 4 Dead", "short": "L4D", "icon": "l4d", "engine": "source", "appid": 500, "server_appid": 222840,
-      "game": "left4dead",
+      "game": "left4dead", "metamod_game_path": true,
       "exe": { "windows": ["srcds.exe"], "linux": ["srcds_run"] },
       "default_map": "l4d_hospital01_apartment", "default_maxplayers": 4
     },
     "l4d2": {
       "name": "Left 4 Dead 2", "short": "L4D2", "icon": "l4d2", "engine": "source", "appid": 550, "server_appid": 222860,
-      "game": "left4dead2",
+      "game": "left4dead2", "metamod_game_path": true,
       "exe": { "windows": ["srcds.exe"], "linux": ["srcds_run"] },
       "default_map": "c1m1_hotel", "default_maxplayers": 8
     },

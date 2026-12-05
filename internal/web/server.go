@@ -3,6 +3,7 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"embed"
@@ -12,12 +13,15 @@ import (
 	"fmt"
 	"github.com/SnipeZilla/szm/internal/netcount"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -136,6 +140,23 @@ func (s *Server) routes() http.Handler {
 			w.Header().Set("Cache-Control", "no-cache")
 		default:
 			w.Header().Set("Cache-Control", "public, max-age=300")
+		}
+		// ...and the ones it has are checked, not sent again: unchanged until szm.exe is (a slow connection loads
+		// the page in a moment, not app.js again each time). Its code and style go compressed (a third of them).
+		etag := `"` + uiVersion + `"`
+		w.Header().Set("ETag", etag)
+		if z := packed(r.URL.Path); z != nil && acceptsGzip(r) {
+			if strings.Contains(r.Header.Get("If-None-Match"), etag) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			h := w.Header()
+			h.Set("Content-Type", mime.TypeByExtension(path.Ext(r.URL.Path)))
+			h.Set("Content-Encoding", "gzip")
+			h.Add("Vary", "Accept-Encoding")
+			h.Set("Content-Length", strconv.Itoa(len(z)))
+			_, _ = w.Write(z)
+			return
 		}
 		files.ServeHTTP(w, r)
 	}))
@@ -264,7 +285,29 @@ func (s *Server) routes() http.Handler {
 	api("POST /api/machines/{node}/code", "a", s.machinesCode)
 	api("DELETE /api/machines/{node}", "a", s.machinesRemove)
 
-	return secure(s.remote(mux))
+	return secure(compress(s.remote(mux)))
+}
+
+// packed gives a file of the page's code or style (app.js, app.css) compressed, once and for all (nil: not one).
+var packedFiles sync.Map
+
+func packed(urlPath string) []byte {
+	if ext := path.Ext(urlPath); ext != ".js" && ext != ".css" {
+		return nil
+	}
+	if z, ok := packedFiles.Load(urlPath); ok {
+		return z.([]byte)
+	}
+	b, err := static.ReadFile("static/" + strings.TrimPrefix(path.Clean(urlPath), "/"))
+	if err != nil {
+		return nil
+	}
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	_, _ = zw.Write(b)
+	_ = zw.Close()
+	z, _ := packedFiles.LoadOrStore(urlPath, buf.Bytes())
+	return z.([]byte)
 }
 
 // secure adds the headers every answer gets.

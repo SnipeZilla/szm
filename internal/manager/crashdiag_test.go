@@ -195,3 +195,21 @@ func TestGameUpdateOneLine(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// Log files deleted by hand change nothing of the server's, as Activity now says them; a folder deleted does.
+func TestDeleteNoise(t *testing.T) {
+	for s, noise := range map[string]bool{
+		"SnipeZilla deleted 23 files in cstrike/addons/sourcemod/logs: L1015.log, L1016.log, L1017.log, L1018.log, L1019.log, L1020.log and 17 more": true,
+		"SnipeZilla deleted 2 files in left4dead/logs: L1.log, L2.log":                                                                               true,
+		"SnipeZilla deleted cstrike/addons/sourcemod/logs/L1015.log":                                                                                 true,
+		"SnipeZilla deleted 23 files in cstrike/addons/sourcemod/logs":                                                                               true, // as it was said before
+		"SnipeZilla deleted the folder left4dead/addons/metamod":                                                                                     false,
+		"SnipeZilla deleted 1 folder and 2 files in left4dead/addons: metamod, metamod.vdf, a.cfg":                                                   false,
+		"SnipeZilla deleted left4dead/addons/metamod/sourcemod.vdf":                                                                                  false,
+		"SnipeZilla deleted the folder cstrike/addons/sourcemod/logs":                                                                                false,
+	} {
+		if noChangeEventRe.MatchString(s) != noise {
+			t.Errorf("%s: noise %v", s, !noise)
+		}
+	}
+}

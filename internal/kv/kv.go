@@ -1,18 +1,21 @@
-// Package kv reads and edits Valve's KeyValues text files (gamemodes_server.txt of CS2): only the part changed is
-// rewritten, the rest of the file (other blocks, comments, layout) stays as it was.
+// Package kv reads and edits Valve's KeyValues text files (gamemodes_server.txt of CS2, the plugins' .vdf of the
+// Source games): only the part changed is rewritten, the rest of the file (other blocks, comments, layout) stays as
+// it was.
 package kv
 
 import "strings"
 
 // Node is a key with a value, or with a block of keys.
 type Node struct {
-	Key   string
-	Value string
-	Block bool
-	Kids  []*Node
-	start int // where its key starts in the text
-	open  int // its block's "{" (Block)
-	close int // its block's "}" (Block)
+	Key    string
+	Value  string
+	Block  bool
+	Kids   []*Node
+	start  int // where its key starts in the text
+	open   int // its block's "{" (Block)
+	close  int // its block's "}" (Block)
+	vstart int // its value in the text, quotes included: text[vstart:vend] (not a Block)
+	vend   int
 }
 
 // Child finds a key of a block, ignoring case (as the game does).
@@ -29,6 +32,7 @@ type token struct {
 	s     string
 	quote bool
 	pos   int
+	end   int // just after it (its closing quote)
 }
 
 func lex(text string) []token {
@@ -43,7 +47,7 @@ func lex(text string) []token {
 				i++
 			}
 		case c == '{' || c == '}':
-			out = append(out, token{s: string(c), pos: i})
+			out = append(out, token{s: string(c), pos: i, end: i + 1})
 			i++
 		case c == '"':
 			start := i
@@ -57,13 +61,13 @@ func lex(text string) []token {
 				i++
 			}
 			i++ // the closing quote
-			out = append(out, token{s: b.String(), quote: true, pos: start})
+			out = append(out, token{s: b.String(), quote: true, pos: start, end: min(i, len(text))})
 		default:
 			start := i
 			for i < len(text) && !strings.ContainsRune(" \t\r\n{}\"", rune(text[i])) {
 				i++
 			}
-			out = append(out, token{s: text[start:i], pos: start})
+			out = append(out, token{s: text[start:i], pos: start, end: i})
 		}
 	}
 	return out
@@ -101,7 +105,7 @@ func Parse(text string) *Node {
 				k++
 				parse(n)
 			} else if k < len(toks) && !(toks[k].s == "}" && !toks[k].quote) {
-				n.Value = toks[k].s
+				n.Value, n.vstart, n.vend = toks[k].s, toks[k].pos, toks[k].end
 				k++
 			}
 			for k < len(toks) && conditional(toks[k]) {
@@ -305,4 +309,36 @@ func DeleteMapGroup(text, group string) (string, bool) {
 		text = text[:from] + text[to:]
 	}
 	return text, found
+}
+
+// pluginFile is the "file" key of a server plugin's .vdf: in its first block that has one ("Plugin", as the
+// engine reads any).
+func pluginFile(root *Node) *Node {
+	for _, top := range root.Kids {
+		if top.Block {
+			if f := top.Child("file"); f != nil && !f.Block && f.vend > f.vstart {
+				return f
+			}
+		}
+	}
+	return nil
+}
+
+// PluginFile gives the file a Source game's server plugin .vdf loads (addons/metamod.vdf: "Plugin" { "file"
+// "addons/metamod/bin/server" }), and whether the text has one.
+func PluginFile(text string) (string, bool) {
+	if f := pluginFile(Parse(text)); f != nil {
+		return f.Value, true
+	}
+	return "", false
+}
+
+// SetPluginFile gives the text of a plugin's .vdf with another file: only that value changes. False when the text
+// has none to change.
+func SetPluginFile(text, file string) (string, bool) {
+	f := pluginFile(Parse(text))
+	if f == nil {
+		return text, false
+	}
+	return text[:f.vstart] + quote(file) + text[f.vend:], true
 }

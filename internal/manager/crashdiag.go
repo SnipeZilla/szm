@@ -349,8 +349,9 @@ func (m *Manager) crashChanges(sn crashSnap) []Change {
 	return out
 }
 
-// noChangeEventRe: what the manager does by itself, that changes nothing of the server's.
-var noChangeEventRe = regexp.MustCompile(`(?i)^(logs older than|backed up|backup .* removed|crash reports removed|deleted \d+ files? in .*/logs$)|deleted \d+ files? in [^ ]*logs$`)
+// noChangeEventRe: what the manager does by itself, that changes nothing of the server's (and log files deleted
+// by hand: "deleted 23 files in cstrike/addons/sourcemod/logs: L1015.log, …", "deleted …/logs/L1015.log").
+var noChangeEventRe = regexp.MustCompile(`(?i)^(logs older than|backed up|backup .* removed|crash reports removed|deleted \d+ files? in .*/logs(: .*)?$)|deleted \d+ files? in [^ ]*logs(: .*)?$|deleted [^ ]*/logs/[^ /]+$`)
 
 // tidyChanges keeps the list short: a file the manager's own line already names (saved, uploaded) is not listed
 // again; the files of an addons push or an update are its line ("1074 files copied"); many files of one folder changed

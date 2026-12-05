@@ -102,8 +102,8 @@ func (s *Server) call(ctx context.Context, machine, method, apiPath string, body
 	go func() {
 		if machine == "" {
 			s.http.Handler.ServeHTTP(rw, req)
-		} else {
-			s.hub.Forward(rw, req, machine, apiPath, lu)
+		} else if err := s.hub.Forward(rw, req, machine, apiPath, lu); err != nil {
+			pw.CloseWithError(err) // cut: its reader gets an error, not a short answer
 		}
 		rw.WriteHeader(http.StatusOK)
 		pw.Close()
